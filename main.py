@@ -4,6 +4,7 @@ Purpose: A program to predict/plot room energy consumption for a smart building 
 """
 
 import sys
+import csv
 import pandas as pd
 from pathlib import Path
 from collections import defaultdict
@@ -20,7 +21,7 @@ from buildings.building_data import VAV
 If chosen to not use the command line, can configure the program using these global variables
 """
 BUILDING = 'SBSG'    # the smart building in which room energy consumption is investigated
-PURPOSE = 'plot'    # predict = 0, plot = 1, summarize = 2
+PURPOSE = 'profile'    # predict = 0, plot = 1, summarize = 2, profile = 3
 ROOMS = None             # None = all rooms, STR = specific room or room type
 # ───────────────────────────────────────────────────────────────────────────────────────
 
@@ -129,6 +130,51 @@ def _vavs_to_rooms(vav_data, building_vavs: Set[VAV], target_rooms: Set[str]) ->
     return rooms_energy
 
 
+class Room15MinWriter:
+    """
+    Streams one row per 15-minute timestamp to output/{building}_room_15min_consumption.csv, one
+    'Room {rm} ILM (kBTU)' / 'Room {rm} NILM (kBTU)' column pair per room (same layout as
+    main.py's purpose='summarize' example output, but every interval instead of one row per day).
+    Rows are written as records are processed, so the whole table never has to sit in memory.
+    """
+
+    def __init__(self, building_vavs: Set[VAV], target_rooms: Set[str], building: str):
+        mapped_rooms = {room.room_num for vav in building_vavs for room in vav.rooms_associated}
+        self.room_cols = sorted(target_rooms & mapped_rooms, key = buildings.room_sort_key)
+        self.rows_written = 0
+        self._fh = None
+        if not self.room_cols:
+            print("No matching rooms to write")
+            return
+
+        self.out_path = Path(f'output/{building}_room_15min_consumption.csv')
+        self.out_path.parent.mkdir(parents = True, exist_ok = True)
+        self._fh = open(self.out_path, 'w', newline = '', encoding = 'utf-8')
+        self._writer = csv.writer(self._fh)
+        header = ['timestamp']
+        for rm in self.room_cols:
+            header += [f"Room {rm} ILM (kBTU)", f"Room {rm} NILM (kBTU)"]
+        self._writer.writerow(header)
+
+    def add_record(self, record, ilm_results: dict, nilm_results: dict, building_vavs: Set[VAV]) -> None:
+        """ilm_results/nilm_results: {VAV: energy} for this one timestamp, as produced each loop iteration."""
+        if self._fh is None:
+            return
+        vav_data = {v.vav_name: [ilm_results.get(v, 0.0), nilm_results.get(v, 0.0)] for v in building_vavs}
+        rooms_energy = _vavs_to_rooms(vav_data, building_vavs, set(self.room_cols))
+        row = [record.timestamp.strftime('%Y-%m-%d %H:%M:%S')]
+        for rm in self.room_cols:
+            ilm_e, nilm_e = rooms_energy[rm] if rm in rooms_energy else (0.0, 0.0)
+            row += [round(ilm_e, 4), round(nilm_e, 4)]
+        self._writer.writerow(row)
+        self.rows_written += 1
+
+    def close(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            print(f"Wrote {self.rows_written} rows x {len(self.room_cols)} rooms to {self.out_path}")
+
+
 def _write_daily_csv(daily: dict, day_info: dict, building_vavs: Set[VAV], target_rooms: Set[str],
                      building: str) -> None:
     """
@@ -192,6 +238,8 @@ def main(building: str, purpose: int, rooms: None | str) -> None:
     n_data_vavs = 0
     stream_vav_totals = {s: defaultdict(float) for s in models.STREAMS}    # [stream][vav_name] = NILM kBTU
 
+    profile_writer = Room15MinWriter(building_vavs, target_rooms, building) if purpose == 3 else None
+
     generator = models.hvac_record_generator(hvac_file, building_vavs)
     for record in generator:
         ilm_results = models.predict_ilm_consumption(building_vavs, record)
@@ -205,6 +253,9 @@ def main(building: str, purpose: int, rooms: None | str) -> None:
 
         accumulator.add_record(record, ilm_results, nilm_results)
         dampers.add_record(record)
+
+        if purpose == 3:
+            profile_writer.add_record(record, ilm_results, nilm_results, building_vavs)
 
         if purpose == 2:
             day = record.timestamp.date()
@@ -222,6 +273,11 @@ def main(building: str, purpose: int, rooms: None | str) -> None:
         {name: [0.0, energy] for name, energy in vav_totals.items()}, building_vavs, all_rooms).values())
         for stream, vav_totals in stream_vav_totals.items()}
     audit.report(len(building_vavs), n_data_vavs, room_totals)
+
+    if purpose == 3:
+        profile_writer.close()
+        return
+
     bucket_of = _write_damper_buckets(dampers, building_vavs, building)
 
     if purpose == 2:
@@ -252,9 +308,9 @@ if __name__ == '__main__':
         print("Usage: main.py building purpose rooms")
         exit(1)
 
-    purposes = {'predict': 0, 'plot': 1, 'summarize': 2}
+    purposes = {'predict': 0, 'plot': 1, 'summarize': 2, 'profile': 3}
     if PURPOSE not in purposes:
-        print("PURPOSE must be predict, plot, or summarize")
+        print("PURPOSE must be predict, plot, summarize, or profile")
         exit(1)
     PURPOSE = purposes[PURPOSE]
 
