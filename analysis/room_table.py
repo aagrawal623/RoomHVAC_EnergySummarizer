@@ -1,23 +1,25 @@
 """
-STEP 2: Build one table per energy method with one row per "profile" (a room, or a group of rooms that
-share exactly the same VAVs), its labels, and the target: daytime energy per square foot per weekday.
+STEP 2: Build one long table per energy method with one row per room per 15-minute timestamp: its
+labels (room_type, size, floor, ahu, vav), a day/night 'cycle' flag, and the target energy reading.
 
-Why "profiles"? In SBSG one VAV often serves 2-6 rooms. The teammate's file splits that VAV's energy between
-its rooms (mostly equally), so the per-room numbers inside a group are not independent measurements.
-We add the group's rooms back together: total energy / total area. That number is right no matter how the
-VAV's energy was split.
+Note: in SBSG one VAV often serves 2-6 rooms, and the teammate's file splits that VAV's energy between
+its rooms (mostly equally), so rows for rooms on the same VAV are not independent measurements at a given
+timestamp. The first version of this script addressed that by merging such rooms into one "profile" and
+summing their energy and area. This version instead keeps one row per room, as a decision tree needs
+room_name as its own column; keep the shared-VAV caveat in mind when you interpret feature importance.
 
 Put this file in:  <repo>/analysis/room_table.py
 
-In:   output/analysis/energy_daytime_<METHOD>.pkl   (from step 1)
+In:   output/analysis/energy_weekday_<METHOD>.pkl   (from step 1)
       data/<building>_vav_room_mapping.csv
-Out:  output/analysis/profiles_<METHOD>.csv          (one row per profile: labels + target)
+Out:  output/analysis/features_<METHOD>.csv
+      (one row per room per 15-min timestamp: building_name, room_name, Timestamp, cycle, features..., energy)
 
 Run (from the repo main folder):  python3 analysis/room_table.py
 """
 import re
 import pandas as pd
-from config import RAW, PROCESSED, FILES, METHODS, TYPE_MAP, DBH_RENAME
+from config import RAW, PROCESSED, FILES, METHODS, TYPE_MAP, DBH_RENAME, FEATURE_COLUMNS, DAY_START, DAY_END
 
 # ---------------------------------------------------------------------------
 # 1. One row per room with its labels (the mapping file has one row per VAV-room pair)
@@ -47,68 +49,59 @@ rooms["room_type"] = rooms["type_raw"].map(TYPE_MAP).fillna(rooms["type_raw"])
 print(f"Rooms in the mapping files: {len(rooms)}  {rooms.building.value_counts().to_dict()}")
 
 
-def largest(group, col):
-    """Label of the largest room in a group (used when rooms on one VAV have different labels)."""
-    return group.loc[group["sq_ft"].idxmax(), col]
+def in_cycle(timestamps: pd.Series) -> pd.Series:
+    """1 where a 15-min timestamp's time-of-day falls in [config.DAY_START, config.DAY_END), else 0."""
+    start, end = pd.Timestamp(DAY_START).time(), pd.Timestamp(DAY_END).time()
+    t = timestamps.dt.time
+    return ((t >= start) & (t < end)).astype(int)
 
 
 # ---------------------------------------------------------------------------
-# 2. For each method: attach energy, drop unusable rooms, merge into profiles, compute the target
+# 2. For each method: attach energy, drop unusable rooms, melt to one row per room per timestamp
 # ---------------------------------------------------------------------------
+final_columns = ["building_name", "room_name", "Timestamp", "cycle"] + FEATURE_COLUMNS + ["energy"]
+rename_to_schema = {"building": "building_name", "room": "room_name", "size_fine": "room_bucket",
+                    "sq_ft": "room_size_sf", "ahu": "ahu_ref", "vavs": "vav_name"}
+
 for method in METHODS:
     print(f"\n{'=' * 60}\n{method}")
-    energy = pd.read_pickle(PROCESSED / f"energy_daytime_{method}.pkl")
-    n_days = energy.index.normalize().nunique()
+    energy = pd.read_pickle(PROCESSED / f"energy_weekday_{method}.pkl")
 
-    r = rooms.copy()
-    in_energy_not_map = sorted(set(energy.columns) - set(r["room_id"]))
-    print(f"  rooms in the energy file but not in the mapping (ignored): {len(in_energy_not_map)} {in_energy_not_map}")
-    no_size = r["sq_ft"].isna()
-    no_energy = ~r["room_id"].isin(energy.columns)
-    print(f"  dropped, no square footage: {no_size.sum()} {sorted(r.loc[no_size, 'room_id'])}")
-    print(f"  dropped, not in the energy file: {(no_energy & ~no_size).sum()} {sorted(r.loc[no_energy & ~no_size, 'room_id'])}")
-    r = r[~no_size & ~no_energy].copy()
-    r["daytime_kbtu"] = r["room_id"].map(energy.sum())          # total over all 53 days
-    zero = r["daytime_kbtu"] <= 0
-    print(f"  dropped, zero energy: {zero.sum()} {sorted(r.loc[zero, 'room_id'])}")
-    r = r[~zero]
+    in_energy_not_map = sorted(set(energy.columns) - set(rooms["room_id"]))
+    print(f"  rooms in the energy file but not in the mapping (dropped): {len(in_energy_not_map)} {in_energy_not_map}")
+    energy = energy.drop(columns = in_energy_not_map, errors = "ignore")
 
-    profiles = []
-    for (building, vavs), g in r.groupby(["building", "vavs"]):
-        profiles.append({
-            "profile_id": f"{building}|" + "+".join(sorted(g["room"])),
-            "building": building,
-            "rooms": ";".join(sorted(g["room"])),
-            "n_rooms": len(g),
-            "room_type": largest(g, "room_type"),
-            "mixed_types": g["room_type"].nunique() > 1,
-            "size_fine": largest(g, "size_fine"),
-            "floor": largest(g, "floor"),
-            "ahu": largest(g, "ahu"),
-            "n_vavs": len(vavs.split("|")),
-            "sq_ft": g["sq_ft"].sum(),
-            "daytime_kbtu": g["daytime_kbtu"].sum(),
-        })
-    p = pd.DataFrame(profiles)
-    p["size_coarse"] = p["size_fine"].str[0]                     # S1 -> S, M2 -> M, L1 -> L
-    p.loc[p["size_fine"].str.startswith("XL"), "size_coarse"] = "XL"
+    room_totals = energy.sum()
+    zero_rooms = sorted(room_totals[room_totals <= 0].index)
+    print(f"  dropped, zero energy the whole period (likely unmetered): {len(zero_rooms)} {zero_rooms}")
+    energy = energy.drop(columns = zero_rooms)
 
-    # The target: daytime energy per square foot, per weekday
-    p["kbtu_per_sqft_day"] = p["daytime_kbtu"] / p["sq_ft"] / n_days
+    no_size = rooms.loc[rooms["room_id"].isin(energy.columns), "sq_ft"].isna()
+    print(f"  rooms with no square footage (kept, room_size_sf left blank): {no_size.sum()}")
 
-    print(f"\n  Profiles: {len(p)}  {p.building.value_counts().to_dict()}   "
-          f"(profiles mixing room types: {p.mixed_types.sum()})")
-    print("  Target, daytime kBTU per sq ft per weekday:")
-    print(p.groupby("building")["kbtu_per_sqft_day"].describe()[["count", "min", "25%", "50%", "75%", "max"]].round(3).to_string())
-    out = PROCESSED / f"profiles_{method}.csv"
-    p.to_csv(out, index=False)
+    # One row per room per 15-min timestamp, labels attached by room_id
+    energy = energy.rename_axis("Timestamp").reset_index()
+    long = energy.melt(id_vars = "Timestamp", var_name = "room_id", value_name = "energy")
+    long = long.merge(rooms, on = "room_id", how = "inner")    # inner drops rooms not in the mapping
+
+    long["cycle"] = in_cycle(long["Timestamp"])
+    long["day_of_week"] = long["Timestamp"].dt.dayofweek
+    long["hour"] = long["Timestamp"].dt.hour
+    long["Timestamp"] = long["Timestamp"].dt.tz_localize(None)
+    long["energy"] = long["energy"].round(4)
+
+    long = long.rename(columns = rename_to_schema)[final_columns]
+    long = long.sort_values(["Timestamp", "building_name", "room_name"]).reset_index(drop = True)
+
+    print(f"  table: {len(long):,} rows x {long.shape[1]} columns, "
+          f"{long['room_name'].nunique()} rooms, cycle=1 for {long['cycle'].mean():.0%} of rows")
+    out = PROCESSED / f"features_{method}.csv"
+    long.to_csv(out, index = False)
     print(f"  saved {out}")
 
-# Room types per building (same for both methods)
-print("\nProfiles per room type:")
-print(pd.crosstab(p.room_type, p.building).to_string())
-
 # Check yourself:
-#   - Open profiles_ILM.csv and find an SBSG profile with n_rooms > 1. Why is it fine to merge those rooms?
-#   - Which building uses more energy per sq ft in the daytime, by ILM? By NILM? Do the two methods agree?
-#   - Which rooms are in the energy file but not in the mapping, and why can't we use them?
+#   - Rows for rooms on the same VAV come from the teammate's split of one measurement; see this file's
+#     docstring. Grouping by vav_name lets you see which rows share that non-independence.
+#   - Compare the energy column's distribution by cycle (0 vs 1): does occupied/unoccupied look like a
+#     feature the tree should find useful, for ILM, for NILM, or both?
+#   - Which rooms were dropped as zero-energy the whole period, and are they the same for ILM and NILM?

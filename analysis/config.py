@@ -33,11 +33,19 @@ LOCAL_TZ = "America/Los_Angeles"
 START, END = "2025-01-13", "2025-03-28"          # inclusive
 HOLIDAYS = ["2025-01-20", "2025-02-17"]          # MLK Day, Presidents' Day
 
-# Mentor's daytime window: 7:00am up to (not including) 10:30pm
+# Mentor's daytime window: 7:00am up to (not including) 10:30pm. Used by room_table.py to label each
+# row's "cycle" (1 = inside this window, 0 = outside it) rather than to drop rows, so the final table
+# keeps both occupied and unoccupied hours and lets a model use cycle as a feature.
 DAY_START, DAY_END = "07:00", "22:30"
 
 # Room bucket file uses DBH's room numbers 3024/4024/5024; the energy file calls them 3028/4028/5028
 DBH_RENAME = {"3024": "3028", "4024": "4028", "5024": "5028"}
+
+# room_table.py's final table, one row per room per 15-min timestamp, in this column order:
+#   building_name, room_name, Timestamp, cycle, <FEATURE_COLUMNS...>, energy
+# Add a name here (and fill it in room_table.py) to bring in another candidate feature.
+FEATURE_COLUMNS = ["room_type", "room_bucket", "room_size_sf", "floor", "ahu_ref", "vav_name",
+                    "day_of_week", "hour"]
 
 # One shared set of room-type names for both buildings
 TYPE_MAP = {
