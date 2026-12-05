@@ -1,140 +1,371 @@
 """
-STEP 3: Which room label best splits rooms by daytime energy per square foot?
+STEP 3: Which features explain how much energy a room uses in a 15-minute interval?
 
-A regression decision tree tries every label and every cut point, and keeps the split that makes the
-groups' energy values least spread out (lowest variance). It repeats that inside each group.
-Runs once per energy method (ILM, NILM) and per building.
+Input: output/analysis/features_<METHOD>.csv from room_table.py, one row per ROOM PER 15-MIN TIMESTAMP:
+    building_name | room_name | Timestamp | cycle | features ... | energy
+    (column 1 = building, 2 = room, 3 = timestamp, last = energy in kBTU; everything else except 'cycle' is a feature)
+
+Each row ("object") is one room at one timestamp. The tree learns rules like
+    "rooms on AH-01, between 9 and 10am, with the damper above 40%  ->  about 0.4 kBTU in those 15 minutes".
+Its final groups are groups of (room, timestamp) rows with similar energy.
+
+How it decides how big the tree should be, and which features matter:
+  1. Grow a big tree with every feature, then prune it back (cost-complexity pruning). The pruning strength is
+     chosen by how well the tree predicts rooms it was NOT built from (GroupKFold: whole rooms are hidden, and
+     rooms that share a VAV are hidden together), using the one-standard-error rule.
+  2. Rank the features with permutation importance on those hidden rooms: shuffle one column, see how much worse
+     the predictions get.
 
 Put this file in:  <repo>/analysis/decision_tree.py
+Run (from the repo main folder):
+    python3 analysis/decision_tree.py                       # features_ILM.csv and features_NILM.csv
+    python3 analysis/decision_tree.py path/to/table.csv     # any table in the same layout
+The first run reads the big CSV once and saves a smaller per-building copy (cache_*.pkl); later runs reuse it.
 
-In:   output/analysis/profiles_<METHOD>.csv   (from step 2)
-Out:  output/analysis/tree_<METHOD>_<building>.png          picture of the tree
-      output/analysis/tree_leaves_<METHOD>_<building>.csv   the final groups
-      output/analysis/tree_summary.csv                      one row per method and building
-
-Run (from the repo main folder):  python3 analysis/decision_tree.py
+Out (in output/analysis/, <tag> = input file name, e.g. features_ILM):
+    trees_<tag>_<building>_tree.txt         the final tree as text
+    trees_<tag>_<building>_pruning.csv      every pruning strength tried and its score on hidden rooms
+    trees_<tag>_<building>_importance.csv   every feature: how much the tree uses it, and how much it matters
+    trees_<tag>_<building>_importance.png   the top features, as a bar chart
+    trees_<tag>_<building>_groups.csv       the final groups: size, energy, which rooms / types / hours
+    trees_<tag>_summary.csv                 one row per building
 """
+import sys
+import time
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import matplotlib
 matplotlib.use("Agg")                      # save pictures to files without opening windows
 import matplotlib.pyplot as plt
-from sklearn.tree import DecisionTreeRegressor, export_text, plot_tree
-from sklearn.model_selection import cross_val_score, KFold
-from config import PROCESSED, OUTPUTS, METHODS
+import sklearn
+from sklearn.tree import DecisionTreeRegressor
+from sklearn.model_selection import GroupKFold, cross_validate
+from sklearn.inspection import permutation_importance
+from config import RAW, PROCESSED, OUTPUTS, METHODS, FILES, DBH_RENAME
 
 # ---- settings you can change ------------------------------------------------
-BUILDINGS = ["DBH", "SBSG"]   # each building gets its own tree (the buildings run too differently to mix)
-MAX_DEPTH = 3                 # how many levels of questions
-MIN_LEAF = 8                  # smallest group the tree is allowed to make
-USE_LOG = True                # model log10(kBTU/sqft/day) so a few very high rooms don't dominate
-N_SHUFFLES = 200              # for the "is it better than luck?" test
-N_RESAMPLES = 200             # for the "is the first split stable?" test
-SIZE_ORDER = ["S1", "S2", "S3", "S4", "S5", "S6", "M1", "M2", "M3", "M4", "L1", "XL1"]
+DAYTIME_ONLY = True           # keep only rows with cycle == 1 (7:00-22:30). False = all hours, cycle becomes a feature
+PER_SQFT = True               # True = energy / room size (kBTU per sq ft per 15 min). False = raw kBTU
+SIZE_COL = "room_size_sf"     # the column with the room's square footage
+USE_LOG = False               # True = log10 of the energy so a few huge readings matter less
+SEARCH_ROWS = None          # rows sampled per building to choose the pruning and rank features (None = all rows;
+                              # more rows = steadier answer but slower: roughly doubles the time per doubling)
+MIN_LEAF_SHARE = 0.002        # smallest group a tree may make, as a share of the rows (0.002 = 0.2%)
+MAX_DEPTH = 12                # safety cap so the full tree stays a manageable size; pruning decides the rest
+N_ALPHAS = 8                  # how many pruning strengths to try (spread along the pruning path)
+N_FOLDS = 5                   # GroupKFold: each round hides about 1/5 of the rooms
+PERM_REPEATS = 3              # permutation importance: how many times each column is shuffled
+N_RESAMPLES = 20              # "is the first split stable?" check (resampling whole rooms)
+MAX_CATEGORIES = 30           # text features with more distinct values than this are skipped (probably an ID)
+CHUNK_ROWS = 200_000          # rows read from the big CSV at a time
+TOP_N = 20                    # how many features to print and plot
 # -----------------------------------------------------------------------------
 
 rng = np.random.default_rng(0)
+NATIVE_NAN = tuple(int(x) for x in sklearn.__version__.split(".")[:2]) >= (1, 3)   # trees can take blanks directly
 
 
-def new_tree():
-    """A fresh, unfitted tree with our settings."""
-    return DecisionTreeRegressor(max_depth=MAX_DEPTH, min_samples_leaf=MIN_LEAF, random_state=0)
+# =============================================================================
+# 1. Read the big table once, keep what we need, cache it per building
+# =============================================================================
+def load_table(path):
+    """
+    Reads the CSV in pieces of CHUNK_ROWS rows. Keeps daytime rows if DAYTIME_ONLY. Numbers become float32
+    (half the memory), text stays text. Splits by building, drops columns that are blank for that building,
+    and saves each building as cache_<tag>_<building>.pkl so the next run skips this step.
+    """
+    tag = path.stem + ("_day" if DAYTIME_ONLY else "_all")
+    header = list(pd.read_csv(path, nrows=0).columns)
+    b_col, r_col, t_col, target = header[0], header[1], header[2], header[-1]
+    caches = {b: PROCESSED / f"cache_{tag}_{b}.pkl" for b in FILES}
+    if all(c.is_file() and c.stat().st_mtime > path.stat().st_mtime for c in caches.values()):
+        print(f"  using cached copies: {[c.name for c in caches.values()]}")
+        return {b: pd.read_pickle(c) for b, c in caches.items()}, b_col, r_col, target
+
+    start = time.time()
+    parts, text_cols, n_read = {b: [] for b in FILES}, set(), 0
+    for chunk in pd.read_csv(path, chunksize=CHUNK_ROWS, low_memory=False):
+        n_read += len(chunk)
+        chunk = chunk.drop(columns=t_col)                    # 'hour' and 'day_of_week' already carry the time
+        if DAYTIME_ONLY and "cycle" in chunk:
+            chunk = chunk[chunk["cycle"] == 1].drop(columns="cycle")
+        for col in chunk.columns.drop([b_col, r_col]):
+            if not pd.api.types.is_numeric_dtype(chunk[col]):   # text, or numbers mixed with a few words
+                num = pd.to_numeric(chunk[col], errors="coerce")
+                if num.notna().sum() >= 0.9 * chunk[col].notna().sum() and col not in text_cols:
+                    chunk[col] = num
+                else:
+                    text_cols.add(col)
+        num_cols = [c for c in chunk.columns if c not in text_cols and c not in (b_col, r_col)]
+        chunk[num_cols] = chunk[num_cols].astype("float32")
+        for b, g in chunk.groupby(b_col):
+            parts.setdefault(b, []).append(g)
+        print(f"  read {n_read:,} rows ({time.time() - start:.0f} s)", end="\r")
+    print()
+
+    tables = {}
+    for b, ps in parts.items():
+        if not ps:
+            continue
+        d = pd.concat(ps, ignore_index=True)
+        for c in text_cols:                                  # a column that was text anywhere is text everywhere
+            d[c] = d[c].map(lambda v: v if isinstance(v, str) or pd.isna(v) else f"{v:g}")
+        blank = [c for c in d.columns if d[c].isna().all()]
+        d = d.drop(columns=blank)
+        d[r_col] = d[r_col].astype(str)
+        d = d.copy()                                         # store it in one tidy block (faster later)
+        print(f"  {b}: {len(d):,} rows, {d[r_col].nunique()} rooms, {d.shape[1] - 3} feature columns "
+              f"({len(blank)} columns blank for this building dropped)")
+        d.to_pickle(caches[b])
+        tables[b] = d
+    return tables, b_col, r_col, target
 
 
-def make_inputs(d):
-    """Turn the labels into the numeric table X that scikit-learn needs."""
-    X = pd.DataFrame(index=d.index)
-    X["sq_ft"] = d["sq_ft"]                                                    # a number, as is
-    X["size_bucket"] = d["size_fine"].map({b: i + 1 for i, b in enumerate(SIZE_ORDER)})  # S1=1 ... XL1=12
-    X["floor"] = d["floor"]                                                    # a number, as is
-    X = X.join(pd.get_dummies(d["ahu"], prefix="ahu").astype(int))             # one 0/1 column per air handler
-    X = X.join(pd.get_dummies(d["room_type"], prefix="type").astype(int))      # one 0/1 column per room type
-    return X
+# =============================================================================
+# 2. Which rooms must be hidden together (they share a VAV, so their energy is one measurement split up)
+# =============================================================================
+def vav_groups(building):
+    files = FILES[building]
+    m = pd.read_csv(RAW / files[1], dtype=str)
+    room_col = "room_num" if "room_num" in m.columns else "room_number"
+    m = m.dropna(subset=[room_col, "vavName"])
+    m[room_col] = m[room_col].str.strip()
+    if building == "DBH":
+        m[room_col] = m[room_col].replace(DBH_RENAME)
+    parent = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for _, g in m.groupby("vavName"):                        # every room on the same VAV joins one group
+        rooms = list(g[room_col])
+        for r in rooms[1:]:
+            parent[find(r)] = find(rooms[0])
+    return {r: find(r) for r in m[room_col]}
 
 
-def analyze(method, building, d):
-    X = make_inputs(d)
-    y = np.log10(d["kbtu_per_sqft_day"]) if USE_LOG else d["kbtu_per_sqft_day"]
-    print(f"\n{'=' * 70}\n{method} / {building}: {len(d)} profiles, {X.shape[1]} input columns")
-    print("Input columns:", list(X.columns))
+# =============================================================================
+# 3. Features -> the all-numbers table X that scikit-learn needs
+# =============================================================================
+def prepare_features(d, feature_cols):
+    """
+    Numbers stay numbers (blanks stay blank if this scikit-learn version handles them, else median-filled).
+    Text becomes one 0/1 column per value ("room_type=Office"); blank text becomes its own value "missing".
+    `owner` remembers which original column each X column came from.
+    """
+    X, owner, notes = {}, {}, []
+    for f in feature_cols:
+        s = d[f]
+        if pd.api.types.is_numeric_dtype(s):
+            if s.nunique(dropna=True) <= 1:
+                notes.append(f"skipped '{f}': one value only")
+                continue
+            if s.isna().any() and not NATIVE_NAN:
+                s = s.fillna(s.median())
+            X[f] = s.astype("float32")
+            owner[f] = f
+        else:
+            s = s.fillna("missing").astype(str)
+            k = s.nunique()
+            if k <= 1 or k > MAX_CATEGORIES:
+                notes.append(f"skipped '{f}': {k} different text value(s)")
+                continue
+            for v, dummy in pd.get_dummies(s, prefix=f, prefix_sep="=").items():
+                X[v] = dummy.astype("float32")
+                owner[v] = f
+    return pd.DataFrame(X, index=d.index), owner, notes
 
-    # 1. Fit the tree on all rooms -------------------------------------------------
-    tree = new_tree().fit(X, y)
-    print(f"\nThe tree (values are {'log10 ' if USE_LOG else ''}kBTU per sq ft per day):")
-    print(export_text(tree, feature_names=list(X.columns), decimals=2))
 
-    # 2. Which labels mattered? -------------------------------------------------------
-    imp = pd.Series(tree.feature_importances_, index=X.columns).sort_values(ascending=False)
-    print("Feature importance (share of the total variance reduction):")
-    print(imp[imp > 0].round(3).to_string())
+def new_tree(alpha=0.0, min_leaf=MIN_LEAF_SHARE):
+    return DecisionTreeRegressor(min_samples_leaf=min_leaf, max_depth=MAX_DEPTH, ccp_alpha=alpha, random_state=0)
 
-    # 3. Is it real? R^2 on rooms the tree did NOT see, compared with shuffled energy ----------
-    #    R^2: 0 = no better than guessing the average for every room; 1 = perfect.
-    cv = KFold(5, shuffle=True, random_state=0)
-    real = cross_val_score(new_tree(), X, y, cv=cv, scoring="r2").mean()
-    shuffled = np.array([cross_val_score(new_tree(), X, rng.permutation(y.values), cv=cv, scoring="r2").mean()
-                         for _ in range(N_SHUFFLES)])
-    p = (np.sum(shuffled >= real) + 1) / (N_SHUFFLES + 1)
-    print(f"\nR^2 on unseen rooms (5-fold cross-validation): {real:.3f}")
-    print(f"Same with shuffled energy values: mean {shuffled.mean():.3f}, best {shuffled.max():.3f}  ->  p = {p:.3f}")
-    print(f"R^2 on the rooms it trained on (always higher): {tree.score(X, y):.3f}")
 
-    # 4. Is the first split stable? Refit on resampled rooms -------------------------------
-    firsts = []
+def one_se_pick(means, ses, simplicity):
+    """Best mean score, then the SIMPLEST option within one standard error of it (bigger simplicity = simpler)."""
+    means, ses, simplicity = map(np.asarray, (means, ses, simplicity))
+    best = means.argmax()
+    ok = np.where(means >= means[best] - ses[best])[0]
+    return ok[np.argmax(simplicity[ok])]
+
+
+def tree_as_text(tree, names, X, unit):
+    """The tree's questions, where blank values go, and each final group's size and average energy."""
+    t, lines = tree.tree_, []
+    has_blanks = X.isna().any().to_numpy()
+    left_blank = getattr(t, "missing_go_to_left", None)
+
+    def walk(node, depth):
+        pad = "|   " * depth
+        if t.children_left[node] == -1:
+            lines.append(f"{pad}--> group {node}: {t.n_node_samples[node]:,} rows, "
+                         f"average {t.value[node].ravel()[0]:.4g}{' (log10 ' + unit + ')' if USE_LOG else ' ' + unit}")
+            return
+        f, cut = t.feature[node], t.threshold[node]
+        blanks = ["", ""]
+        if left_blank is not None and has_blanks[f]:
+            blanks[0 if left_blank[node] else 1] = "   (+ blanks)"
+        lines.append(f"{pad}|--- {names[f]} <= {cut:.3g}{blanks[0]}")
+        walk(t.children_left[node], depth + 1)
+        lines.append(f"{pad}|--- {names[f]} >  {cut:.3g}{blanks[1]}")
+        walk(t.children_right[node], depth + 1)
+    walk(0, 0)
+    return "\n".join(lines)
+
+
+# =============================================================================
+# 4. Everything for one building
+# =============================================================================
+def analyze(tag, building, d, r_col, target):
+    print(f"\n{'=' * 78}\n{tag} / {building}")
+    d = d[d[target].notna()].reset_index(drop=True).copy()
+    unit = "kBTU"
+    if PER_SQFT:                                             # energy per square foot of the room
+        ok = d[SIZE_COL].notna() & (d[SIZE_COL] > 0)
+        if (~ok).any():
+            print(f"  dropped {(~ok).sum():,} rows of {d.loc[~ok, r_col].nunique()} room(s) with no {SIZE_COL}")
+        d = d[ok].reset_index(drop=True).copy()
+        d[target] = d[target] / d[SIZE_COL]
+        unit = "kBTU/sq ft"
+    y = d[target].to_numpy(dtype="float64")
+    if USE_LOG:
+        tiny = np.quantile(y[y > 0], 0.01)
+        y = np.log10(np.clip(y, 0, None) + tiny)
+    groups_map = vav_groups(building)
+    groups = d[r_col].map(groups_map).fillna(d[r_col]).to_numpy()
+    print(f"{len(d):,} rows, {d[r_col].nunique()} rooms in {len(set(groups))} VAV groups "
+          f"(rooms sharing a VAV are always hidden together)")
+
+    feature_cols = [c for c in d.columns if c not in (d.columns[0], r_col, target)]
+    X, owner, notes = prepare_features(d, feature_cols)
+    for n in notes[:15]:
+        print("  note:", n)
+    if len(notes) > 15:
+        print(f"  note: ... and {len(notes) - 15} more skipped columns")
+    print(f"{len(set(owner.values()))} usable features -> {X.shape[1]} columns for the tree"
+          f"{'' if NATIVE_NAN else ' (blanks filled with medians: scikit-learn < 1.3)'}")
+
+    # ---- sample for the search -------------------------------------------------
+    n = len(d) if SEARCH_ROWS is None else min(SEARCH_ROWS, len(d))
+    idx = np.sort(rng.choice(len(d), size=n, replace=False))
+    Xs, ys, gs = X.iloc[idx], y[idx], groups[idx]
+    cv = GroupKFold(n_splits=N_FOLDS)
+
+    # ---- choose the pruning strength on hidden rooms ------------------------------
+    t0 = time.time()
+    alphas = np.unique(new_tree().cost_complexity_pruning_path(Xs, ys).ccp_alphas)
+    if len(alphas) > N_ALPHAS:
+        alphas = alphas[np.unique(np.linspace(0, len(alphas) - 1, N_ALPHAS).round().astype(int))]
+    rows = []
+    for a in alphas:
+        res = cross_validate(new_tree(a), Xs, ys, cv=cv, groups=gs, scoring="r2", return_estimator=True)
+        s = res["test_score"]                                # one R^2 per round of hidden rooms
+        leaves = int(np.mean([t.get_n_leaves() for t in res["estimator"]]))
+        rows.append({"alpha": a, "groups": leaves, "cv_r2": s.mean(), "cv_r2_se": s.std(ddof=1) / np.sqrt(len(s))})
+        print(f"  pruning {a:.3g}: {leaves:4d} groups, R^2 on hidden rooms {s.mean():.3f} "
+              f"(+/- {rows[-1]['cv_r2_se']:.3f})  [{time.time() - t0:.0f} s]")
+    pruning = pd.DataFrame(rows)
+    pruning.to_csv(OUTPUTS / f"trees_{tag}_{building}_pruning.csv", index=False)
+    i = one_se_pick(pruning["cv_r2"], pruning["cv_r2_se"], pruning["alpha"])
+    alpha, cv_r2, cv_se = pruning.loc[i, "alpha"], pruning.loc[i, "cv_r2"], pruning.loc[i, "cv_r2_se"]
+    print(f"Chosen (1-SE rule): pruning {alpha:.3g}, R^2 on hidden rooms {cv_r2:.3f} "
+          f"(best of all strengths {pruning['cv_r2'].max():.3f})")
+
+    # ---- permutation importance on hidden rooms -----------------------------------
+    t0 = time.time()
+    perm = pd.Series(0.0, index=X.columns)
+    for train, test in cv.split(Xs, ys, gs):
+        t = new_tree(alpha).fit(Xs.iloc[train], ys[train])
+        used = Xs.columns[t.feature_importances_ > 0]        # columns the tree never uses have importance 0
+        if len(used):
+            r = permutation_importance(t, Xs.iloc[test], ys[test], scoring="r2", n_repeats=PERM_REPEATS,
+                                       random_state=0, n_jobs=1)
+            perm += pd.Series(r.importances_mean, index=Xs.columns).reindex(perm.index).fillna(0) / N_FOLDS
+    print(f"  permutation importance done [{time.time() - t0:.0f} s]")
+
+    # ---- final tree on all rows ------------------------------------------------
+    tree = new_tree(alpha).fit(X, y)
+    train_r2 = tree.score(X, y)
+    text = tree_as_text(tree, list(X.columns), X, unit)
+    (OUTPUTS / f"trees_{tag}_{building}_tree.txt").write_text(text + "\n")
+    print(f"\nFinal tree: {tree.get_n_leaves()} groups, depth {tree.get_depth()}, "
+          f"R^2 on all rows it was built from {train_r2:.3f}")
+    print(text if tree.get_n_leaves() <= 24 else
+          "\n".join(text.split("\n")[:40]) + f"\n  ... (full tree in trees_{tag}_{building}_tree.txt)")
+
+    imp = pd.DataFrame({"feature": [owner[c] for c in X.columns], "column": X.columns,
+                        "tree_importance": tree.feature_importances_, "hidden_room_importance": perm.values})
+    imp = imp.sort_values(["hidden_room_importance", "tree_importance"], ascending=False)
+    imp.to_csv(OUTPUTS / f"trees_{tag}_{building}_importance.csv", index=False)
+    top = imp[(imp.tree_importance > 0) | (imp.hidden_room_importance > 0)].head(TOP_N)
+    print(f"\nTop features (hidden_room_importance = how much R^2 on hidden rooms drops when the column is shuffled):")
+    print(top.to_string(index=False, float_format=lambda v: f"{v:.3f}"))
+    if len(top):
+        fig, ax = plt.subplots(figsize=(8, 0.35 * len(top) + 1))
+        ax.barh(top["column"][::-1], top["hidden_room_importance"][::-1], color="tab:blue")
+        ax.set_xlabel("drop in R^2 on hidden rooms when the column is shuffled")
+        ax.set_title(f"{tag} / {building}: most important features")
+        fig.savefig(OUTPUTS / f"trees_{tag}_{building}_importance.png", dpi=110, bbox_inches="tight")
+        plt.close(fig)
+
+    # first split stability: resample whole VAV groups
+    firsts = {}
+    uniq = np.unique(gs)
     for _ in range(N_RESAMPLES):
-        i = rng.integers(0, len(d), len(d))                      # draw rooms with replacement
-        t = new_tree().fit(X.iloc[i], y.iloc[i])
-        firsts.append(X.columns[t.tree_.feature[0]])
-    first_share = pd.Series(firsts).value_counts(normalize=True)
-    print(f"\nFirst split when the rooms are resampled ({N_RESAMPLES} refits):")
-    print(first_share.round(2).head(5).to_string())
+        pick = rng.choice(uniq, size=len(uniq), replace=True)
+        rows_i = np.concatenate([np.where(gs == g)[0] for g in pick])
+        t = new_tree(alpha).fit(Xs.iloc[rows_i], ys[rows_i])
+        if t.tree_.node_count > 1:
+            f = owner[Xs.columns[t.tree_.feature[0]]]
+            firsts[f] = firsts.get(f, 0) + 1
+    firsts = pd.Series(firsts, dtype=float).sort_values(ascending=False) / N_RESAMPLES
+    print("\nFirst split when whole rooms are resampled:", ", ".join(f"{k} {v:.2f}" for k, v in firsts.items()))
 
-    # 5. The final groups (leaves): within-group spread vs all rooms -------------------------
-    d = d.copy()
-    d["leaf"] = tree.apply(X)
-    logv = np.log10(d["kbtu_per_sqft_day"])
-    leaves = d.groupby("leaf").agg(
-        n=("profile_id", "size"),
-        median_kbtu_per_sqft_day=("kbtu_per_sqft_day", "median"),
-        spread_log10_std=("kbtu_per_sqft_day", lambda v: np.log10(v).std()),
-        main_type=("room_type", lambda v: v.value_counts().index[0]),
-        types=("room_type", lambda v: dict(v.value_counts())),
-    ).sort_values("median_kbtu_per_sqft_day")
-    within = np.mean([logv[d["leaf"] == lf].var() for lf in d["leaf"].unique()])
-    print("\nFinal groups (lowest to highest energy):")
-    print(leaves.round(3).to_string())
-    print(f"Spread inside groups vs all rooms (variance of log10): {within:.3f} vs {logv.var():.3f}")
+    # ---- the final groups ------------------------------------------------------
+    leaf = tree.apply(X)
+    g = d.assign(group=leaf, y=y)
+    desc = g.groupby("group").agg(rows=("y", "size"), rooms=(r_col, "nunique"),
+                                  mean_energy=(target, "mean"), median_energy=(target, "median"),
+                                  spread=(target, "std"))                 # in kBTU/sq ft when PER_SQFT
+    for col in [c for c in ("room_type", "ahu_ref") if c in g]:
+        desc[f"main_{col}"] = g.groupby("group")[col].agg(
+            lambda s: f"{s.value_counts().index[0]} ({s.value_counts(normalize=True).iloc[0]:.0%})" if s.notna().any() else "")
+    if "hour" in g:
+        desc["hours"] = g.groupby("group")["hour"].agg(lambda s: f"{int(s.quantile(.1))}-{int(s.quantile(.9))}")
+    desc["top_rooms"] = g.groupby("group")[r_col].agg(
+        lambda s: ", ".join(f"{k} ({v:.0%})" for k, v in s.value_counts(normalize=True).head(3).items()))
+    desc = desc.sort_values("mean_energy")
+    desc.to_csv(OUTPUTS / f"trees_{tag}_{building}_groups.csv")
+    print(f"\nFinal groups (energy in {unit} per 15 min, lowest to highest; 'hours' = middle 80% of the rows' hours):")
+    print(desc.head(30).to_string(float_format=lambda v: f"{v:.4g}"))
+    if len(desc) > 30:
+        print(f"  ... {len(desc) - 30} more groups in trees_{tag}_{building}_groups.csv")
 
-    leaves.to_csv(OUTPUTS / f"tree_leaves_{method}_{building}.csv")
-    fig, ax = plt.subplots(figsize=(18, 8))
-    plot_tree(tree, feature_names=list(X.columns), filled=True, impurity=False, precision=2, fontsize=9, ax=ax)
-    ax.set_title(f"{method} / {building}: regression tree on daytime {'log10 ' if USE_LOG else ''}kBTU per sq ft per weekday")
-    plt.tight_layout()
-    plt.savefig(OUTPUTS / f"tree_{method}_{building}.png", dpi=130)
-    plt.close()
-    print(f"Saved tree_{method}_{building}.png and tree_leaves_{method}_{building}.csv in {OUTPUTS}")
-
-    return {"method": method, "building": building, "profiles": len(d),
-            "first_split": X.columns[tree.tree_.feature[0]], "first_split_stable_share": round(first_share.iloc[0], 2),
-            "top_importances": "; ".join(f"{k} {v:.2f}" for k, v in imp[imp > 0].head(3).items()),
-            "cv_r2": round(real, 3), "shuffled_r2_mean": round(shuffled.mean(), 3), "p_value": round(p, 3),
-            "train_r2": round(tree.score(X, y), 3)}
+    return {"input": tag, "building": building, "rows": len(d), "rooms": d[r_col].nunique(),
+            "usable_features": len(set(owner.values())), "groups": tree.get_n_leaves(), "depth": tree.get_depth(),
+            "cv_r2_hidden_rooms": round(cv_r2, 3), "cv_r2_se": round(cv_se, 3), "train_r2": round(train_r2, 3),
+            "top_feature": top["column"].iloc[0] if len(top) else "",
+            "first_split": firsts.index[0] if len(firsts) else "",
+            "first_split_share": round(firsts.iloc[0], 2) if len(firsts) else 0.0}
 
 
-summary = []
-for method in METHODS:
-    profiles = pd.read_csv(PROCESSED / f"profiles_{method}.csv")
-    for building in BUILDINGS:
-        d = profiles[profiles["building"] == building].reset_index(drop=True)
-        summary.append(analyze(method, building, d))
+def run_file(path):
+    print(f"\n{'#' * 78}\n{path.name}   (daytime only: {DAYTIME_ONLY}, per sq ft: {PER_SQFT}, log: {USE_LOG})")
+    tables, b_col, r_col, target = load_table(path)
+    rows = [analyze(path.stem, b, d, r_col, target) for b, d in tables.items()]
+    summary = pd.DataFrame(rows)
+    summary.to_csv(OUTPUTS / f"trees_{path.stem}_summary.csv", index=False)
+    print(f"\nSUMMARY for {path.stem} (saved as trees_{path.stem}_summary.csv)")
+    print(summary.to_string(index=False))
 
-summary = pd.DataFrame(summary)
-summary.to_csv(OUTPUTS / "tree_summary.csv", index=False)
-print(f"\n{'=' * 70}\nSUMMARY (also saved as tree_summary.csv)")
-print(summary.to_string(index=False))
 
-# Check yourself:
-#   - In each printed tree, find the first split. Does the feature importance agree it is the most important label?
-#   - Why is the cross-validated R^2 lower than the R^2 on the training rooms?
-#   - If p is above 0.05, what should you conclude about that tree?
-#   - Do ILM and NILM pick the same first split? If not, which would you trust, and why?
+if __name__ == "__main__":
+    paths = [Path(a) for a in sys.argv[1:]] or [PROCESSED / f"features_{m}.csv" for m in METHODS]
+    for p in paths:
+        if not p.is_file():
+            sys.exit(f"Not found: {p}  (put the features files in output/analysis/, or give the path)")
+        run_file(p)
